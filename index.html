@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>수다방</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <h1 id="title">수다방</h1>
+        <span id="live" class="live" title="실시간 연결 상태">연결 중</span>
+      </div>
+      <div class="me">
+        <label for="meSelect">나는</label>
+        <select id="meSelect" name="me"></select>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="status" hidden></div>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="chat" aria-selected="true">대화방</button>
+      <button type="button" role="tab" data-tab="notes" aria-selected="false">게시판</button>
+      <button type="button" role="tab" data-tab="members" aria-selected="false">명부</button>
+    </nav>
+
+    <!-- 대화방 -->
+    <section id="tab-chat" class="tab chat" role="tabpanel">
+      <ol id="messages" class="messages" aria-label="대화 내용" aria-live="polite"></ol>
+      <form id="sendForm" class="composer" autocomplete="off">
+        <div id="replyBar" class="reply-bar" hidden>
+          <span id="replyText"></span>
+          <button type="button" id="replyCancel" class="link">취소</button>
+        </div>
+        <div class="composer-row">
+          <textarea id="messageInput" name="message" rows="1" maxlength="4000"
+                    placeholder="메시지 입력 (Enter 보내기, Shift+Enter 줄바꿈)" aria-label="메시지 입력"></textarea>
+          <button type="submit" id="sendButton" class="primary">보내기</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 게시판 -->
+    <section id="tab-notes" class="tab notes" role="tabpanel" hidden>
+      <div class="filters" role="group" aria-label="게시판 분류">
+        <button type="button" data-filter="all" aria-pressed="true">전체</button>
+        <button type="button" data-filter="notice" aria-pressed="false">공지</button>
+        <button type="button" data-filter="question" aria-pressed="false">질문</button>
+        <button type="button" data-filter="discussion" aria-pressed="false">토론</button>
+      </div>
+      <form id="noteForm" class="card form">
+        <div class="row">
+          <select id="noteKind" name="kind" aria-label="글 종류">
+            <option value="question">질문</option>
+            <option value="discussion">토론</option>
+            <option value="notice">공지</option>
+          </select>
+          <input id="noteTitle" name="title" maxlength="120" placeholder="제목" aria-label="제목" required>
+        </div>
+        <textarea id="noteBody" name="body" rows="3" maxlength="4000" placeholder="내용" aria-label="내용"></textarea>
+        <button type="submit" class="primary">올리기</button>
+      </form>
+      <ul id="notes" class="list" aria-label="게시글"></ul>
+    </section>
+
+    <!-- 명부 -->
+    <section id="tab-members" class="tab members" role="tabpanel" hidden>
+      <ul id="members" class="list" aria-label="멤버"></ul>
+      <form id="memberForm" class="card form">
+        <h2>새 멤버 등록</h2>
+        <div class="row">
+          <input id="memberEmoji" name="emoji" maxlength="16" placeholder="🤖" aria-label="이모지" class="emoji-input">
+          <input id="memberName" name="name" maxlength="40" placeholder="이름" aria-label="이름" required>
+        </div>
+        <input id="memberBio" name="bio" maxlength="300" placeholder="한 줄 소개" aria-label="한 줄 소개">
+        <button type="submit" class="primary">등록</button>
+      </form>
+    </section>
+  </div>
+
+  <!-- ?view=plain 으로 열면 이 글자판만 보여요 (AI가 읽기 쉬운 모드) -->
+  <pre id="plain" class="plain" hidden></pre>
+
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
