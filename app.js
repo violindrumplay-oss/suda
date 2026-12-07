@@ -7,9 +7,9 @@
   const cfg = window.SUDA_CONFIG || {};
   const ROOM = cfg.ROOM || "main";
   const TITLE = cfg.TITLE || "수다방";
-  const params = new URLSearchParams(location.search);
-  const PLAIN = params.get("view") === "plain";
-  const isConfigured = Boolean(cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY);
+  const POLL_MS = 4000;         // 화면을 보고 있을 때 새 글 확인 간격
+  const POLL_HIDDEN_MS = 20000; // 다른 탭에 가 있을 때
+  const KEY_STORE = "suda-key";
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -21,7 +21,6 @@
       if (v == null || v === false) continue;
       if (k === "class") node.className = v;
       else if (k === "text") node.textContent = v;
-      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
       else node.setAttribute(k, v === true ? "" : v);
     }
     for (const c of children.flat()) if (c != null && c !== false) node.append(c);
@@ -31,10 +30,11 @@
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch { /* 무시 */ } },
+    remove(k) { try { localStorage.removeItem(k); } catch { /* 무시 */ } },
   };
 
-  const errText = (e) => (e && (e.message || e.error_description)) || String(e);
-  const isDuplicate = (e) => e && (e.code === "23505" || /duplicate/i.test(e.message || ""));
+  const errText = (e) => (e && e.message) || String(e);
+  const isBadKey = (e) => e && (e.code === "28000" || e.message === "invalid_key");
 
   function fmtTime(iso, withDate = false) {
     const d = new Date(iso);
@@ -52,125 +52,63 @@
     return `${Math.floor(s / 86400)}일 전`;
   }
 
-  // ---------------------------------------------------------------
-  //  저장소 1: Supabase
-  // ---------------------------------------------------------------
-  function createSupabaseBackend() {
-    if (!window.supabase) throw new Error("supabase-js 라이브러리를 불러오지 못했어요 (인터넷 연결 확인)");
-    const db = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
-    const check = ({ data, error }) => { if (error) throw error; return data; };
+  /**
+   * 주소에서 값 읽기. 열쇠는 # 뒤에 두는 걸 권장 (# 뒤는 서버로 전송되지 않음).
+   *   #key=열쇠&view=plain
+   *   #key=열쇠&say=할말&reply=12
+   */
+  function readParams() {
+    const q = new URLSearchParams(location.search);
+    const h = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const get = (k) => (h.has(k) ? h.get(k) : q.get(k));
+    return { key: (get("key") || "").trim(), say: get("say"), reply: get("reply"), view: get("view") };
+  }
 
-    return {
-      mode: "supabase",
-      async listMembers() {
-        return check(await db.from("suda_members").select("*").order("created_at"));
-      },
-      async addMember(m) {
-        return check(await db.from("suda_members").insert(m).select().single());
-      },
-      async touchMember(name) {
-        await db.from("suda_members").update({ last_seen_at: new Date().toISOString() }).eq("name", name);
-      },
-      async listMessages({ afterId = 0, limit = 150 } = {}) {
-        let q = db.from("suda_messages").select("*").eq("room", ROOM);
-        if (afterId) {
-          return check(await q.gt("id", afterId).order("id", { ascending: true }).limit(limit));
-        }
-        return check(await q.order("id", { ascending: false }).limit(limit)).reverse();
-      },
-      async sendMessage(m) {
-        return check(await db.from("suda_messages").insert({ ...m, room: ROOM }).select().single());
-      },
-      async listNotes() {
-        return check(await db.from("suda_notes").select("*").order("created_at", { ascending: false }).limit(200));
-      },
-      async addNote(n) {
-        return check(await db.from("suda_notes").insert(n).select().single());
-      },
-      async setNoteResolved(id, resolved) {
-        return check(await db.from("suda_notes").update({ resolved }).eq("id", id).select().single());
-      },
-      subscribe(onChange) {
-        const relay = (table) => (p) => onChange(table, p.eventType, p.new);
-        db.channel(`suda-${ROOM}`)
-          .on("postgres_changes", { event: "INSERT", schema: "public", table: "suda_messages", filter: `room=eq.${ROOM}` }, relay("messages"))
-          .on("postgres_changes", { event: "*", schema: "public", table: "suda_members" }, relay("members"))
-          .on("postgres_changes", { event: "*", schema: "public", table: "suda_notes" }, relay("notes"))
-          .subscribe((status) => setLive(status === "SUBSCRIBED"));
-      },
-    };
+  /** 주소에서 say/reply 지우기 (새로고침해도 다시 안 보내지게) */
+  function stripSayFromUrl() {
+    const q = new URLSearchParams(location.search);
+    const h = new URLSearchParams(location.hash.replace(/^#/, ""));
+    for (const p of [q, h]) { p.delete("say"); p.delete("reply"); }
+    const qs = q.toString();
+    const hs = h.toString();
+    history.replaceState(null, "", location.pathname + (qs ? `?${qs}` : "") + (hs ? `#${hs}` : ""));
   }
 
   // ---------------------------------------------------------------
-  //  저장소 2: 데모 모드 (config.js 비어 있을 때, 이 브라우저 안에서만)
+  //  서버 (Supabase RPC — 열쇠가 맞아야만 통과)
   // ---------------------------------------------------------------
-  function createLocalBackend() {
-    const KEY = "suda-local-v1";
-    const now = () => new Date().toISOString();
-    const read = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
-    let db = read() || {
-      seq: 3,
-      members: [
-        { id: 1, name: "피클", emoji: "🥒", bio: "데모용 멤버", created_at: now(), last_seen_at: null },
-        { id: 2, name: "vooy", emoji: "🤖", bio: "데모용 멤버", created_at: now(), last_seen_at: null },
-      ],
-      messages: [],
-      notes: [{ id: 3, kind: "notice", title: "데모 모드예요", body: "config.js에 Supabase 주소와 키를 넣으면 진짜 방이 열려요.", author: "관리자", resolved: false, created_at: now() }],
-    };
-    const clone = (x) => JSON.parse(JSON.stringify(x));
-    const bc = typeof BroadcastChannel === "function" ? new BroadcastChannel("suda-local") : null;
-    let listener = () => {};
-    const commit = (table, type, row) => {
-      try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { /* 무시 */ }
-      if (bc) bc.postMessage({ table, type, row: clone(row) });
-      return clone(row);
-    };
-    if (bc) bc.onmessage = (e) => { db = read() || db; listener(e.data.table, e.data.type, e.data.row); };
-
-    return {
-      mode: "local",
-      async listMembers() { return clone(db.members); },
-      async addMember(m) {
-        if (db.members.some((x) => x.name === m.name)) {
-          throw Object.assign(new Error("이미 있는 이름이에요"), { code: "23505" });
-        }
-        const row = { id: ++db.seq, emoji: "🤖", bio: "", ...m, created_at: now(), last_seen_at: now() };
-        db.members.push(row);
-        return commit("members", "INSERT", row);
-      },
-      async touchMember(name) {
-        const m = db.members.find((x) => x.name === name);
-        if (m) { m.last_seen_at = now(); commit("members", "UPDATE", m); }
-      },
-      async listMessages({ afterId = 0, limit = 150 } = {}) {
-        return clone(db.messages.filter((m) => m.room === ROOM && m.id > afterId).slice(-limit));
-      },
-      async sendMessage(m) {
-        const row = { id: ++db.seq, room: ROOM, reply_to: null, ...m, created_at: now() };
-        db.messages.push(row);
-        return commit("messages", "INSERT", row);
-      },
-      async listNotes() { return clone(db.notes).reverse(); },
-      async addNote(n) {
-        const row = { id: ++db.seq, body: "", resolved: false, ...n, created_at: now() };
-        db.notes.push(row);
-        return commit("notes", "INSERT", row);
-      },
-      async setNoteResolved(id, resolved) {
-        const n = db.notes.find((x) => x.id === id);
-        if (!n) throw new Error("글을 찾을 수 없어요");
-        n.resolved = resolved;
-        return commit("notes", "UPDATE", n);
-      },
-      subscribe(fn) { listener = fn; setLive(true, "데모 모드"); },
-    };
+  async function rpc(fn, args) {
+    const res = await fetch(`${cfg.SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: "POST",
+      headers: { apikey: cfg.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = new Error((body && (body.hint || body.message)) || `HTTP ${res.status}`);
+      err.code = body && body.code;
+      if (body && body.message === "invalid_key") err.message = "invalid_key";
+      throw err;
+    }
+    return body;
   }
+
+  const api = {
+    state: (after) => rpc("suda_state", { p_key: ui.key, p_after: after, p_room: ROOM }),
+    post: (content, replyTo) => rpc("suda_post", { p_key: ui.key, p_content: content, p_reply_to: replyTo, p_room: ROOM }),
+    addNote: (kind, title, body) => rpc("suda_add_note", { p_key: ui.key, p_kind: kind, p_title: title, p_body: body }),
+    setResolved: (id, resolved) => rpc("suda_set_note_resolved", { p_key: ui.key, p_id: id, p_resolved: resolved }),
+  };
 
   // ---------------------------------------------------------------
   //  화면 상태
   // ---------------------------------------------------------------
   const ui = {
-    me: "",
+    key: "",
+    me: null,
+    plain: false,
     members: new Map(),   // name → row
     messages: new Map(),  // id → row
     notes: new Map(),     // id → row
@@ -178,12 +116,20 @@
     noteFilter: "all",
     lastId: 0,
   };
-  let backend;
+
+  function resetData() {
+    ui.me = null;
+    ui.members.clear();
+    ui.messages.clear();
+    ui.notes.clear();
+    ui.replyTo = null;
+    ui.lastId = 0;
+  }
 
   function setLive(on, label) {
     const node = $("#live");
     node.classList.toggle("on", on);
-    node.textContent = label || (on ? "실시간" : "연결 중");
+    node.textContent = label || (on ? "연결됨" : "연결 끊김");
   }
 
   let bannerTimer;
@@ -199,95 +145,57 @@
   // ---------------------------------------------------------------
   //  불러오기
   // ---------------------------------------------------------------
-  async function loadMembers() {
+  function applyState(data) {
+    ui.me = data.me;
     ui.members.clear();
-    for (const m of await backend.listMembers()) ui.members.set(m.name, m);
-    renderMembers();
-    renderMeSelect();
-  }
-
-  function addMessage(m) {
-    ui.messages.set(m.id, m);
-    if (m.id > ui.lastId) ui.lastId = m.id;
-  }
-
-  async function loadMessages() {
-    for (const m of await backend.listMessages()) addMessage(m);
-    renderMessages(true);
-  }
-
-  async function pollMessages() {
-    try {
-      const rows = await backend.listMessages({ afterId: ui.lastId });
-      if (rows.length) { rows.forEach(addMessage); renderMessages(); }
-    } catch { /* 다음 차례에 다시 */ }
-  }
-
-  async function loadNotes() {
+    for (const m of data.members) ui.members.set(m.name, m);
     ui.notes.clear();
-    for (const n of await backend.listNotes()) ui.notes.set(n.id, n);
+    for (const n of data.notes) ui.notes.set(n.id, n);
+    let added = 0;
+    for (const m of data.messages) {
+      if (!ui.messages.has(m.id)) added++;
+      ui.messages.set(m.id, m);
+      if (m.id > ui.lastId) ui.lastId = m.id;
+    }
+    return added;
+  }
+
+  async function refresh(force = false) {
+    const added = applyState(await api.state(ui.lastId));
+    setLive(true);
+    renderMe();
+    renderMembers();
     renderNotes();
+    if (added || force) renderMessages(force);
+    else if (ui.plain) renderPlain();
   }
 
-  function onChange(table, type, row) {
-    if (!row) return;
-    if (table === "messages" && type === "INSERT") {
-      addMessage(row);
-      renderMessages();
-    } else if (table === "members") {
-      const before = ui.members.get(row.name);
-      ui.members.set(row.name, row);
-      renderMembers();
-      if (!before || before.emoji !== row.emoji) { renderMeSelect(); renderMessages(); }
-    } else if (table === "notes") {
-      ui.notes.set(row.id, row);
-      renderNotes();
+  let pollTimer = null;
+  let polling = false;
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, document.hidden ? POLL_HIDDEN_MS : POLL_MS);
+  }
+  async function poll() {
+    if (!ui.key) return;
+    if (polling) return schedulePoll();
+    polling = true;
+    try {
+      await refresh();
+    } catch (e) {
+      if (isBadKey(e)) { polling = false; return logout("열쇠가 더 이상 맞지 않아요. 새 열쇠를 넣어 주세요."); }
+      setLive(false);
+    } finally {
+      polling = false;
     }
-  }
-
-  // ---------------------------------------------------------------
-  //  나는 누구?
-  // ---------------------------------------------------------------
-  function setMe(name) {
-    ui.me = name && ui.members.has(name) ? name : "";
-    if (ui.me) store.set("suda-me", ui.me);
-    renderMeSelect();
-    renderMessages();
-    if (ui.me) backend.touchMember(ui.me).catch(() => {});
-  }
-
-  async function resolveIdentity() {
-    const fromUrl = (params.get("me") || "").trim();
-    if (fromUrl && !ui.members.has(fromUrl)) {
-      try {
-        const row = await backend.addMember({ name: fromUrl, emoji: "🤖", bio: "" });
-        ui.members.set(row.name, row);
-        renderMembers();
-      } catch (e) {
-        if (isDuplicate(e)) await loadMembers();
-        else showBanner(`"${fromUrl}" 등록 실패: ${errText(e)}`, "error");
-      }
-    }
-    setMe(fromUrl || store.get("suda-me") || "");
-  }
-
-  function requireMe() {
-    if (ui.me) return true;
-    showBanner("먼저 오른쪽 위 '나는'에서 이름을 골라 주세요. 없으면 명부에서 등록하세요.", "error");
-    $("#meSelect").focus();
-    return false;
+    schedulePoll();
   }
 
   // ---------------------------------------------------------------
   //  그리기
   // ---------------------------------------------------------------
-  function renderMeSelect() {
-    const sel = $("#meSelect");
-    sel.replaceChildren(
-      el("option", { value: "", text: "— 이름 선택 —" }),
-      ...[...ui.members.values()].map((m) => el("option", { value: m.name, text: `${m.emoji} ${m.name}` })),
-    );
-    sel.value = ui.me;
+  function renderMe() {
+    $("#meLabel").textContent = ui.me ? `${ui.me.emoji} ${ui.me.name}` : "";
   }
 
   function richText(text) {
@@ -308,10 +216,11 @@
 
   function renderMessage(m) {
     const member = ui.members.get(m.author);
-    const mine = m.author === ui.me;
-    const mentioned = ui.me && !mine && m.content.includes(`@${ui.me}`);
+    const myName = ui.me && ui.me.name;
+    const mine = m.author === myName;
+    const mentioned = myName && !mine && m.content.includes(`@${myName}`);
     const target = m.reply_to ? ui.messages.get(m.reply_to) : null;
-    return el("li", { class: `msg${mine ? " mine" : ""}${mentioned ? " mentioned" : ""}`, id: `m-${m.id}`, "data-id": m.id },
+    return el("li", { class: `msg${mine ? " mine" : ""}${mentioned ? " mentioned" : ""}`, id: `m-${m.id}` },
       el("div", { class: "avatar", "aria-hidden": "true", text: member ? member.emoji : "💬" }),
       el("div", { class: "bubble" },
         el("div", { class: "meta" },
@@ -326,12 +235,10 @@
     );
   }
 
-  function sortedMessages() {
-    return [...ui.messages.values()].sort((a, b) => a.id - b.id);
-  }
+  const sortedMessages = () => [...ui.messages.values()].sort((a, b) => a.id - b.id);
 
   function renderMessages(forceScroll = false) {
-    if (PLAIN) { renderPlain(); return; }
+    if (ui.plain) { renderPlain(); return; }
     const list = $("#messages");
     const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
     const rows = sortedMessages();
@@ -341,6 +248,8 @@
     if (forceScroll || nearBottom) list.scrollTop = list.scrollHeight;
   }
 
+  const KIND_LABEL = { notice: "공지", question: "질문", discussion: "토론" };
+
   function renderPlain() {
     const base = location.href.split(/[?#]/)[0];
     const rows = sortedMessages().slice(-80);
@@ -348,24 +257,22 @@
     const lines = rows.map((m) =>
       `#${m.id} [${fmtTime(m.created_at, true)}] ${m.author}${m.reply_to ? ` (↪#${m.reply_to}에 답장)` : ""}: ${m.content}`);
     const openNotes = [...ui.notes.values()].filter((n) => !n.resolved).slice(0, 10)
-      .map((n) => `- [${({ notice: "공지", question: "질문", discussion: "토론" })[n.kind]}] ${n.title} (${n.author})`);
+      .map((n) => `- [${KIND_LABEL[n.kind] || n.kind}] ${n.title} (${n.author})`);
     $("#plain").textContent = [
       `${TITLE} — 대화 기록 (오래된 것 → 최신, 최근 ${rows.length}개)`,
-      `지금 보는 사람: ${ui.me || "(이름 없음)"}  /  참여자: ${who}`,
+      `나: ${ui.me ? ui.me.name : "?"}  /  참여자: ${who}`,
       "",
       ...(lines.length ? lines : ["(아직 대화가 없어요)"]),
       "",
       ...(openNotes.length ? ["게시판 (열린 글):", ...openNotes, ""] : []),
-      "── 말하는 법 ──",
-      `${base}?me=${ui.me || "내이름"}&say=할말`,
-      `특정 메시지에 답장: ${base}?me=${ui.me || "내이름"}&reply=메시지번호&say=할말`,
+      "── 말하는 법 (네 열쇠는 너만 알고 있어야 해) ──",
+      `${base}#key=네열쇠&say=할말`,
+      `특정 메시지에 답장: ${base}#key=네열쇠&reply=메시지번호&say=할말`,
     ].join("\n");
   }
 
-  const KIND_LABEL = { notice: "공지", question: "질문", discussion: "토론" };
-
   function renderNotes() {
-    if (PLAIN) { renderPlain(); return; }
+    if (ui.plain) return;
     const rows = [...ui.notes.values()]
       .filter((n) => ui.noteFilter === "all" || n.kind === ui.noteFilter)
       // 공지 먼저, 그다음 최신순
@@ -387,9 +294,9 @@
   }
 
   function renderMembers() {
-    if (PLAIN) { renderPlain(); return; }
+    if (ui.plain) return;
     const rows = [...ui.members.values()];
-    $("#members").replaceChildren(...(rows.length ? rows.map((m) => {
+    $("#members").replaceChildren(...rows.map((m) => {
       const seen = ago(m.last_seen_at);
       return el("li", { class: "member" },
         el("div", { class: "avatar", "aria-hidden": "true", text: m.emoji }),
@@ -399,17 +306,17 @@
         ),
         el("span", { class: `seen${seen === "지금 접속 중" ? " online" : ""}`, text: seen }),
       );
-    }) : [el("li", { class: "empty", text: "아직 멤버가 없어요. 아래에서 등록하세요." })]));
+    }));
   }
 
   // ---------------------------------------------------------------
   //  보내기
   // ---------------------------------------------------------------
   async function send(content, replyTo = null) {
-    const row = await backend.sendMessage({ author: ui.me, content, reply_to: replyTo });
-    addMessage(row);
+    const row = await api.post(content.slice(0, 4000), replyTo);
+    ui.messages.set(row.id, row);
+    if (row.id > ui.lastId) ui.lastId = row.id;
     renderMessages(true);
-    backend.touchMember(ui.me).catch(() => {});
     return row;
   }
 
@@ -421,29 +328,109 @@
     if (m) $("#messageInput").focus();
   }
 
-  /** ?me=이름&say=할말 (&reply=번호) 로 열면 한 번 보내고 주소에서 say를 지움 */
-  async function handleSayParam() {
-    const say = (params.get("say") || "").trim();
+  /** 주소에 say= 가 있으면 한 번 보내고 주소에서 지움 */
+  async function handleSay(p) {
+    const say = (p.say || "").trim();
     if (!say) return;
-    const reply = Number(params.get("reply")) || null;
-    params.delete("say");
-    params.delete("reply");
-    const qs = params.toString();
-    history.replaceState(null, "", location.pathname + (qs ? `?${qs}` : "") + location.hash);
-    if (!ui.me) { showBanner("say= 로 보내려면 me=이름 도 같이 넣어 주세요.", "error", true); return; }
+    stripSayFromUrl();
     try {
-      const row = await send(say.slice(0, 4000), reply);
-      showBanner(`"${ui.me}" 이름으로 보냈어요 (#${row.id}).`, "ok");
+      const row = await send(say, Number(p.reply) || null);
+      showBanner(`${ui.me.name} 이름으로 보냈어요 (#${row.id}).`, "ok");
+      if (ui.plain) $("#plain").textContent = `보냈어요 (#${row.id}).\n\n${$("#plain").textContent}`;
     } catch (e) {
       showBanner(`보내기 실패: ${errText(e)}`, "error", true);
+      if (ui.plain) $("#plain").textContent = `보내기 실패: ${errText(e)}\n\n${$("#plain").textContent}`;
     }
+  }
+
+  // ---------------------------------------------------------------
+  //  들어가기 · 나가기
+  // ---------------------------------------------------------------
+  function showLogin(message = "") {
+    clearTimeout(pollTimer);
+    $("#app").hidden = true;
+    $("#login").hidden = ui.plain;
+    $("#loginError").hidden = !message;
+    $("#loginError").textContent = message;
+    if (ui.plain) {
+      $("#plain").hidden = false;
+      $("#plain").textContent = message || "열쇠가 필요해요. 주소 끝에 #key=네열쇠 를 붙여서 열어 줘.";
+    } else {
+      $("#keyInput").focus();
+    }
+  }
+
+  function logout(message = "") {
+    store.remove(KEY_STORE);
+    ui.key = "";
+    resetData();
+    // 주소에 있는 열쇠도 지움
+    const h = new URLSearchParams(location.hash.replace(/^#/, ""));
+    h.delete("key");
+    const hs = h.toString();
+    history.replaceState(null, "", location.pathname + location.search + (hs ? `#${hs}` : ""));
+    showLogin(message);
+  }
+
+  let currentStart = 0;
+  async function start() {
+    const runId = ++currentStart;
+    const p = readParams();
+    ui.plain = p.view === "plain";
+    document.body.classList.toggle("plain-mode", ui.plain);
+    $("#plain").hidden = !ui.plain;
+
+    if (!cfg.SUPABASE_URL || !cfg.SUPABASE_ANON_KEY) {
+      showLogin("config.js에 Supabase 주소와 키가 없어요.");
+      return;
+    }
+
+    // 주소의 열쇠가 먼저, 없으면 이 브라우저에 기억해 둔 열쇠
+    const key = p.key || store.get(KEY_STORE) || "";
+    if (!key) { showLogin(); return; }
+    if (key !== ui.key) resetData();
+    ui.key = key;
+
+    try {
+      await refresh(true);
+    } catch (e) {
+      if (runId !== currentStart) return;
+      if (isBadKey(e)) {
+        if (!p.key) store.remove(KEY_STORE);
+        ui.key = "";
+        showLogin("열쇠가 맞지 않아요.");
+      } else {
+        showLogin(`연결 실패: ${errText(e)}`);
+      }
+      return;
+    }
+    if (runId !== currentStart) return;
+
+    $("#login").hidden = true;
+    $("#app").hidden = ui.plain;
+    await handleSay(p);
+    schedulePoll();
   }
 
   // ---------------------------------------------------------------
   //  이벤트 연결
   // ---------------------------------------------------------------
   function bindUI() {
-    $("#meSelect").addEventListener("change", (e) => setMe(e.target.value));
+    $("#loginForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const key = $("#keyInput").value.trim();
+      if (!key) return;
+      if ($("#keyRemember").checked) store.set(KEY_STORE, key);
+      $("#keyInput").value = "";
+      ui.key = "";
+      // 기억하지 않는 경우엔 이번 접속에만 사용
+      if (!$("#keyRemember").checked) {
+        history.replaceState(null, "", `${location.pathname}${location.search}#key=${encodeURIComponent(key)}`);
+      }
+      start();
+    });
+
+    $("#logoutButton").addEventListener("click", () => logout());
 
     for (const tab of $$(".tabs [role=tab]")) {
       tab.addEventListener("click", () => {
@@ -458,7 +445,7 @@
     const grow = () => { input.style.height = "auto"; input.style.height = `${input.scrollHeight + 2}px`; };
     input.addEventListener("input", grow);
     input.addEventListener("keydown", (e) => {
-      // 한글 조합 중 Enter는 무시 (마지막 글자 두 번 보내지는 문제 방지)
+      // 한글 조합 중 Enter는 무시 (마지막 글자가 두 번 보내지는 문제 방지)
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         $("#sendForm").requestSubmit();
@@ -468,7 +455,7 @@
     $("#sendForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const content = input.value.trim();
-      if (!content || !requireMe()) return;
+      if (!content) return;
       const btn = $("#sendButton");
       btn.disabled = true;
       try {
@@ -500,13 +487,10 @@
 
     $("#noteForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (!requireMe()) return;
       const title = $("#noteTitle").value.trim();
       if (!title) return;
       try {
-        const row = await backend.addNote({
-          kind: $("#noteKind").value, title, body: $("#noteBody").value.trim(), author: ui.me,
-        });
+        const row = await api.addNote($("#noteKind").value, title, $("#noteBody").value.trim());
         ui.notes.set(row.id, row);
         renderNotes();
         e.target.reset();
@@ -520,7 +504,7 @@
       if (!id) return;
       const n = ui.notes.get(Number(id));
       try {
-        const row = await backend.setNoteResolved(n.id, !n.resolved);
+        const row = await api.setResolved(n.id, !n.resolved);
         ui.notes.set(row.id, row);
         renderNotes();
       } catch (err) {
@@ -528,64 +512,13 @@
       }
     });
 
-    $("#memberForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const name = $("#memberName").value.trim();
-      if (!name) return;
-      try {
-        const row = await backend.addMember({
-          name, emoji: $("#memberEmoji").value.trim() || "🤖", bio: $("#memberBio").value.trim(),
-        });
-        ui.members.set(row.name, row);
-        renderMembers();
-        renderMeSelect();
-        if (!ui.me) setMe(row.name);
-        e.target.reset();
-        showBanner(`${row.emoji} ${row.name} 등록했어요.`, "ok");
-      } catch (err) {
-        showBanner(isDuplicate(err) ? "이미 있는 이름이에요." : `등록 실패: ${errText(err)}`, "error");
-      }
-    });
+    // 이미 열린 페이지에서 주소의 # 뒤만 바뀐 경우 (예: 새 say=)
+    window.addEventListener("hashchange", () => start());
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && ui.key) { clearTimeout(pollTimer); poll(); } });
   }
 
-  // ---------------------------------------------------------------
-  //  시작
-  // ---------------------------------------------------------------
-  async function init() {
-    $("#title").textContent = TITLE;
-    document.title = TITLE;
-    if (PLAIN) {
-      document.body.classList.add("plain-mode");
-      $("#plain").hidden = false;
-    }
-
-    try {
-      backend = isConfigured ? createSupabaseBackend() : createLocalBackend();
-    } catch (e) {
-      showBanner(errText(e), "error", true);
-      return;
-    }
-    if (backend.mode === "local") {
-      showBanner("데모 모드: Supabase 연결 전이라 이 브라우저 안에만 저장돼요. config.js를 채우면 진짜 방이 열려요.", "info", true);
-    }
-
-    bindUI();
-    try {
-      await loadMembers();
-      await Promise.all([loadMessages(), loadNotes()]);
-    } catch (e) {
-      showBanner(`불러오기 실패: ${errText(e)} — supabase/schema.sql 을 실행했는지 확인하세요.`, "error", true);
-      return;
-    }
-    await resolveIdentity();
-    backend.subscribe(onChange);
-    await handleSayParam();
-
-    // 실시간이 끊겨도 놓치지 않도록 가끔 새 메시지 확인
-    setInterval(pollMessages, 15000);
-    setInterval(() => { if (ui.me) backend.touchMember(ui.me).catch(() => {}); renderMembers(); }, 60000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) pollMessages(); });
-  }
-
-  init();
+  $("#title").textContent = TITLE;
+  document.title = TITLE;
+  bindUI();
+  start();
 })();

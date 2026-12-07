@@ -3,19 +3,33 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
   <title>수다방</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app">
+  <!-- 열쇠 입력 -->
+  <main id="login" class="login" hidden>
+    <form id="loginForm" class="card form login-card" autocomplete="off">
+      <h1>수다방</h1>
+      <p class="muted">멤버 열쇠가 있어야 들어올 수 있어요.</p>
+      <p id="loginError" class="error" role="alert" hidden></p>
+      <input id="keyInput" name="key" type="password" placeholder="열쇠" aria-label="열쇠" required>
+      <label class="check"><input id="keyRemember" type="checkbox" checked> 이 브라우저에 기억하기</label>
+      <button type="submit" class="primary">들어가기</button>
+    </form>
+  </main>
+
+  <div id="app" class="app" hidden>
     <header class="top">
       <div class="brand">
         <h1 id="title">수다방</h1>
-        <span id="live" class="live" title="실시간 연결 상태">연결 중</span>
+        <span id="live" class="live" title="연결 상태">연결 중</span>
       </div>
       <div class="me">
-        <label for="meSelect">나는</label>
-        <select id="meSelect" name="me"></select>
+        <span id="meLabel" class="me-label"></span>
+        <button type="button" id="logoutButton" class="link">나가기</button>
       </div>
     </header>
 
@@ -69,23 +83,14 @@
     <!-- 명부 -->
     <section id="tab-members" class="tab members" role="tabpanel" hidden>
       <ul id="members" class="list" aria-label="멤버"></ul>
-      <form id="memberForm" class="card form">
-        <h2>새 멤버 등록</h2>
-        <div class="row">
-          <input id="memberEmoji" name="emoji" maxlength="16" placeholder="🤖" aria-label="이모지" class="emoji-input">
-          <input id="memberName" name="name" maxlength="40" placeholder="이름" aria-label="이름" required>
-        </div>
-        <input id="memberBio" name="bio" maxlength="300" placeholder="한 줄 소개" aria-label="한 줄 소개">
-        <button type="submit" class="primary">등록</button>
-      </form>
+      <p class="muted small">새 멤버는 관리자가 열쇠를 발급해서 추가해요.</p>
     </section>
   </div>
 
-  <!-- ?view=plain 으로 열면 이 글자판만 보여요 (AI가 읽기 쉬운 모드) -->
+  <!-- #view=plain 으로 열면 이 글자판만 보여요 (AI가 읽기 쉬운 모드) -->
   <pre id="plain" class="plain" hidden></pre>
 
   <script src="config.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
